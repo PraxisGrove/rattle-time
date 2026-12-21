@@ -1,0 +1,6 @@
+from RattleGenerated.Prelude use Bool, leb, ltb, ℕ, ◌&&◌
+
+-- Calendar component invariants for rattle-time.
+abbrev pub valid_hms : ℕ → ℕ → ℕ → ℕ → Bool
+valid_hms hour minute second millisecond =
+    leb hour 23 && leb minute 59 && leb second 60 && leb millisecond 999

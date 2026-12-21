@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-time`: Civil UTC calendar, RFC 3339 / ISO-8601, HTTP IMF-fixdate, and X.509 ASN.1 time codecs for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+
+const SECS_PER_MIN: i64 = 60;
+const SECS_PER_HOUR: i64 = 3_600;
+const SECS_PER_DAY: i64 = 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeError {
+    InvalidFormat,
+    OutOfRange,
+    InvalidUtf8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub millisecond: u16,
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's proleptic Gregorian days-since-1970-01-01 to `(year, month, day)`.
+pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+    let z_shifted = z + 719_468;
+    let era = if z_shifted >= 0 {
+        z_shifted
+    } else {
+        z_shifted - 146_096
+    } / 146_097;
+    let doe = (z_shifted - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m as u8, d as u8)
+}
+
+/// Inverse of `civil_from_days`: returns days since `1970-01-01`.
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+/// Weekday `0 = Sunday .. 6 = Saturday` from days since `1970-01-01` (Thursday).
+pub fn weekday_from_days(z: i64) -> u8 {
+    let rem = (z + 4).rem_euclid(7);
+    rem as u8
+}
+
+impl UtcDateTime {
+    pub fn new(
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        millisecond: u16,
+    ) -> Result<UtcDateTime, TimeError> {
+        if !(1..=12).contains(&month) {
+            return Err(TimeError::OutOfRange);
+        }
+        let max_d = days_in_month(year, month);
+        if day == 0 || day > max_d || hour > 23 || minute > 59 || second > 60 || millisecond > 999 {
+            return Err(TimeError::OutOfRange);
+        }
+        Ok(UtcDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+        })
+    }
+
+    pub fn from_unix_secs(secs: i64) -> UtcDateTime {
+        Self::from_unix_ms(secs * 1_000)
+    }
+
+    pub fn from_unix_ms(unix_ms: i64) -> UtcDateTime {
+        let secs = unix_ms.div_euclid(1_000);
+        let ms = unix_ms.rem_euclid(1_000) as u16;
+        let days = secs.div_euclid(SECS_PER_DAY);
+        let sod = secs.rem_euclid(SECS_PER_DAY);
+        let (year, month, day) = civil_from_days(days);
+        let hour = (sod / SECS_PER_HOUR) as u8;
+        let minute = ((sod % SECS_PER_HOUR) / SECS_PER_MIN) as u8;
+        let second = (sod % SECS_PER_MIN) as u8;
+        UtcDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond: ms,
+        }
+    }
+
+    pub fn to_unix_secs(&self) -> i64 {
+        let days = days_from_civil(self.year, self.month, self.day);
+        let sod = (self.hour as i64) * SECS_PER_HOUR
+            + (self.minute as i64) * SECS_PER_MIN
+            + (self.second.min(59) as i64);
+        days * SECS_PER_DAY + sod
+    }
+
+    pub fn to_unix_ms(&self) -> i64 {
+        self.to_unix_secs() * 1_000 + (self.millisecond as i64)
+    }
+
+    /// Formats as RFC 3339 (`2026-12-21T15:37:08Z` or `2026-12-21T15:37:08.123Z`).
+    pub fn to_rfc3339(&self) -> String {
+        if self.millisecond == 0 {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                self.year, self.month, self.day, self.hour, self.minute, self.second
+            )
+        } else {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                self.year,
+                self.month,
+                self.day,
+                self.hour,
+                self.minute,
+                self.second,
+                self.millisecond
+            )
+        }
+    }
+
+    /// Formats as RFC 9110 HTTP `IMF-fixdate` (`Mon, 21 Dec 2026 07:37:08 GMT`).
+    pub fn to_http_date(&self) -> String {
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let days = days_from_civil(self.year, self.month, self.day);
+        let wd = WDAYS[weekday_from_days(days) as usize];
+        let mo = MONTHS[(self.month - 1) as usize];
+        format!(
+            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            wd, self.day, mo, self.year, self.hour, self.minute, self.second
+        )
+    }
+
+    /// Parses RFC 3339 / ISO-8601 timestamps (`Z` or `±HH:MM` offset) and normalizes to UTC.
+    pub fn parse_rfc3339(s: &str) -> Result<UtcDateTime, TimeError> {
+        let b = s.as_bytes();
+        if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+            return Err(TimeError::InvalidFormat);
+        }
+        let year = parse_digits_i32(&b[0..4])?;
+        let month = parse_digits_u8(&b[5..7])?;
+        let day = parse_digits_u8(&b[8..10])?;
+        let hour = parse_digits_u8(&b[11..13])?;
+        let minute = parse_digits_u8(&b[14..16])?;
+        let second = parse_digits_u8(&b[17..19])?;
+
+        let mut pos = 19;
+        let mut ms = 0u16;
+        if pos < b.len() && b[pos] == b'.' {
+            pos += 1;
+            let frac_start = pos;
+            while pos < b.len() && b[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos == frac_start {
+                return Err(TimeError::InvalidFormat);
+            }
+            let mut scale = 100u16;
+            let mut k = frac_start;
+            while k < pos && scale > 0 {
+                ms += ((b[k] - b'0') as u16) * scale;
+                scale /= 10;
+                k += 1;
+            }
+        }
+
+        let local = UtcDateTime::new(year, month, day, hour, minute, second, ms)?;
+        if pos >= b.len() {
+            return Err(TimeError::InvalidFormat);
+        }
+        let offset_secs = if b[pos] == b'Z' || b[pos] == b'z' {
+            if pos + 1 != b.len() {
+                return Err(TimeError::InvalidFormat);
+            }
+            0i64
+        } else if b[pos] == b'+' || b[pos] == b'-' {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return Err(TimeError::InvalidFormat);
+            }
+            let sign = if b[pos] == b'+' { 1i64 } else { -1i64 };
+            let oh = parse_digits_u8(&b[pos + 1..pos + 3])?;
+            let om = parse_digits_u8(&b[pos + 4..pos + 6])?;
+            if oh > 23 || om > 59 {
+                return Err(TimeError::OutOfRange);
+            }
+            sign * ((oh as i64) * 3_600 + (om as i64) * 60)
+        } else {
+            return Err(TimeError::InvalidFormat);
+        };
+
+        Ok(UtcDateTime::from_unix_ms(
+            local.to_unix_ms() - offset_secs * 1_000,
+        ))
+    }
+
+    /// Parses RFC 5280 ASN.1 X.509 `UTCTime` (tag `0x17`, `YYMMDDHHMMSSZ`)
+    /// and `GeneralizedTime` (tag `0x18`, `YYYYMMDDHHMMSSZ`).
+    pub fn parse_asn1_x509_time(tag: u8, bytes: &[u8]) -> Result<UtcDateTime, TimeError> {
+        match tag {
+            0x17 => {
+                // UTCTime: YYMMDDHHMMSSZ (RFC 5280 Section 4.1.2.5.1: YY >= 50 -> 19YY, YY < 50 -> 20YY)
+                if bytes.len() != 13 || bytes[12] != b'Z' {
+                    return Err(TimeError::InvalidFormat);
+                }
+                let yy = parse_digits_i32(&bytes[0..2])?;
+                let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+                let month = parse_digits_u8(&bytes[2..4])?;
+                let day = parse_digits_u8(&bytes[4..6])?;
+                let hour = parse_digits_u8(&bytes[6..8])?;
+                let minute = parse_digits_u8(&bytes[8..10])?;
+                let second = parse_digits_u8(&bytes[10..12])?;
+                UtcDateTime::new(year, month, day, hour, minute, second, 0)
+            }
+            0x18 => {
+                // GeneralizedTime: YYYYMMDDHHMMSSZ
+                if bytes.len() != 15 || bytes[14] != b'Z' {
+                    return Err(TimeError::InvalidFormat);
+                }
+                let year = parse_digits_i32(&bytes[0..4])?;
+                let month = parse_digits_u8(&bytes[4..6])?;
+                let day = parse_digits_u8(&bytes[6..8])?;
+                let hour = parse_digits_u8(&bytes[8..10])?;
+                let minute = parse_digits_u8(&bytes[10..12])?;
+                let second = parse_digits_u8(&bytes[12..14])?;
+                UtcDateTime::new(year, month, day, hour, minute, second, 0)
+            }
+            _ => Err(TimeError::InvalidFormat),
+        }
+    }
+}
+
+fn parse_digits_i32(b: &[u8]) -> Result<i32, TimeError> {
+    let mut acc = 0i32;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return Err(TimeError::InvalidFormat);
+        }
+        acc = acc * 10 + ((c - b'0') as i32);
+    }
+    Ok(acc)
+}
+
+fn parse_digits_u8(b: &[u8]) -> Result<u8, TimeError> {
+    let v = parse_digits_i32(b)?;
+    u8::try_from(v).map_err(|_| TimeError::OutOfRange)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UtcDateTime;
+
+    #[test]
+    fn rfc3339_offset_http_date_and_x509_asn1_time() {
+        let dt = UtcDateTime::parse_rfc3339("2026-12-21T15:37:08.250+08:00").unwrap();
+        assert_eq!(dt.to_rfc3339(), "2026-12-21T07:37:08.250Z");
+        assert_eq!(dt.to_http_date(), "Mon, 21 Dec 2026 07:37:08 GMT");
+
+        let round = UtcDateTime::from_unix_ms(dt.to_unix_ms());
+        assert_eq!(round, dt);
+
+        // Leap day 2024-02-29
+        let leap = UtcDateTime::parse_rfc3339("2024-02-29T23:59:59Z").unwrap();
+        assert_eq!(leap.to_rfc3339(), "2024-02-29T23:59:59Z");
+
+        // X.509 UTCTime & GeneralizedTime
+        let x_utc = UtcDateTime::parse_asn1_x509_time(0x17, b"261221073708Z").unwrap();
+        assert_eq!(x_utc.to_rfc3339(), "2026-12-21T07:37:08Z");
+        let x_gen = UtcDateTime::parse_asn1_x509_time(0x18, b"20550101000000Z").unwrap();
+        assert_eq!(x_gen.year, 2055);
+    }
+}

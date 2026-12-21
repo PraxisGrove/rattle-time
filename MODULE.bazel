@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-time: Proleptic Gregorian civil calendar, RFC 3339 / ISO-8601, HTTP-date, and X.509 ASN.1 time library for Rattle."""
+
+module(
+    name = "rattle_time",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
